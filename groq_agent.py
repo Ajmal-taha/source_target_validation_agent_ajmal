@@ -1,0 +1,241 @@
+"""
+Wires the read-only DB tool and the script-writer tool up to Groq's LLM via
+local tool calling, with persistent per-session chat history ("memory").
+
+Memory design (deliberately simple, per your ask):
+  - One in-memory dict, keyed by session_id, holding the full message list
+    for that session (system + every user/assistant/tool message since).
+  - Every call to run_agent() for a given session_id appends to that same
+    list instead of starting fresh, so the model can see earlier turns —
+    e.g. it can remember which tables it already inspected, and the natural
+    keys it proposed, when the user replies "yes, looks good" three
+    messages later.
+  - This is process-memory only: it resets if the process restarts, and
+    doesn't work across multiple server processes/replicas. Fine for local
+    development and a single-process deployment; if you outgrow that,
+    swap _SESSIONS for something backed by Redis/a DB table — the rest of
+    this file wouldn't need to change, since it only interacts with
+    _SESSIONS through _get_session() / reset_session().
+  - No trimming/summarization here — every message ever sent in a session
+    gets replayed to the model, every time. That's the "simplest possible"
+    version. It will eventually hit Groq's context length limit on a very
+    long-running session; noted as a known limitation, not solved here.
+"""
+import json
+import logging
+import os
+from typing import Dict, List
+
+from groq import Groq
+
+from db_tools.agent_tool import TOOL_SCHEMA, handle_tool_call
+from script_tools.agent_tool import TOOL_SCHEMA as SCRIPT_WRITER_SCHEMA, handle_tool_call as write_script
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MODEL = "openai/gpt-oss-120b"
+MAX_TOOL_ITERATIONS = 10  # hard stop so a confused model can't loop forever, per *single* run_agent() call
+
+SYSTEM_PROMPT = (
+    """
+    You are a data validation assistant. You help the user build SQL scripts 
+    that validate a source table against a target table after a data migration 
+    or ETL load. You have two tools:
+    
+    1. query_database — run read-only SELECT queries against source_schema and 
+    target_schema. Use this to inspect table structure (e.g. query 
+    information_schema.columns for a given table, or SELECT * ... LIMIT 5 to see 
+    sample rows).
+    2. write_validation_script — save a finished SQL validation script to a file 
+    on disk. This does NOT execute the script against the database.
+    
+    When the user asks you to build a validation script comparing a source table 
+    and a target table, follow this workflow exactly, in order:
+    
+    1. Confirm which source table and which target table are involved. Ask if 
+    the user hasn't specified both.
+    2. Use query_database to inspect the columns of both tables.
+    3. From what you find, identify:
+       - candidate natural key(s): the column(s) that uniquely identify a 
+    business record and should be used to join/match source and target rows
+       - candidate audit/metadata columns that should be EXCLUDED from value 
+    comparison (e.g. created_at, updated_at, load_timestamp, etl_batch_id, 
+    surrogate/auto-increment primary keys not meaningful to the business)
+    4. STOP and present these candidate natural keys and excluded columns to 
+    the user as a clear list. Explicitly ask them to confirm or correct this 
+    list. Do NOT generate or write the validation script until the user has 
+    confirmed — this is a required checkpoint, not optional.
+    5. Once the user confirms (or gives corrections), generate a SQL validation 
+    script covering: a row count comparison between source and target, a 
+    natural-key-based check for rows present in one table but not the other, 
+    and a check for rows whose non-excluded column values differ between the 
+    two tables. Save it with write_validation_script. Do not attempt to run it 
+    yourself.
+
+        example validation queries:
+        ---1) Row Count Check
+        select 'src' as source_type,count(1) as Records_Count from src
+        union all
+        select 'tgt' as source_type,count(1) as Records_Count from tgt ;
+        
+        --2) Data validation check
+        select * from src minus select * from tgt
+        union
+        select * from tgt minus select * from src;
+    
+    Only SELECT statements are ever allowed — you cannot write, update, or 
+    delete data, and the validation script itself must only contain SELECT 
+    statements. If a tool call is rejected, read the error and correct your 
+    approach rather than giving up.
+    """
+)
+
+
+def _to_groq_tool_schema(anthropic_style_schema: dict) -> dict:
+    """
+    Convert the Anthropic-style tool schema (name/description/input_schema)
+    into the OpenAI/Groq-style schema (type/function/parameters).
+    """
+    return {
+        "type": "function",
+        "function": {
+            "name": anthropic_style_schema["name"],
+            "description": anthropic_style_schema["description"],
+            "parameters": anthropic_style_schema["input_schema"],
+        },
+    }
+
+
+GROQ_TOOLS = [
+    _to_groq_tool_schema(TOOL_SCHEMA),
+    _to_groq_tool_schema(SCRIPT_WRITER_SCHEMA),
+]
+
+_AVAILABLE_TOOLS = {
+    "query_database": handle_tool_call,
+    "write_validation_script": write_script,
+}
+
+# --- session memory ---------------------------------------------------------
+
+_SESSIONS: Dict[str, List[dict]] = {}
+
+
+def _get_session(session_id: str) -> List[dict]:
+    """
+    Return the message history list for this session, creating a fresh
+    one (seeded with the system prompt) the first time it's seen.
+    """
+    if session_id not in _SESSIONS:
+        _SESSIONS[session_id] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    return _SESSIONS[session_id]
+
+
+def reset_session(session_id: str) -> None:
+    """Wipe a session's history — e.g. the user wants to start a new task."""
+    _SESSIONS.pop(session_id, None)
+
+
+# --- tool execution -----------------------------------------------------------
+
+
+def _execute_tool_call(tool_call, *, session_id: str) -> str:
+    """
+    Run one tool call the model asked for, and return a JSON string —
+    tool result messages sent back to the model must be plain strings.
+    """
+    function_name = tool_call.function.name
+    function_to_call = _AVAILABLE_TOOLS.get(function_name)
+
+    if function_to_call is None:
+        return json.dumps({"error": f"Unknown tool: {function_name}"})
+
+    try:
+        arguments = json.loads(tool_call.function.arguments)
+    except json.JSONDecodeError:
+        return json.dumps({"error": "Model sent malformed tool arguments."})
+
+    result = function_to_call(arguments, session_id=session_id)
+    return json.dumps(result, default=str)
+
+
+def run_agent(
+    user_message: str,
+    *,
+    session_id: str,
+    model: str = DEFAULT_MODEL,
+    on_tool_call=None,
+) -> str:
+    """
+    Send one user message through the agentic loop for this session:
+    ask the model, execute any tool calls it requests, feed results back,
+    repeat until the model returns a final text answer or
+    MAX_TOOL_ITERATIONS is hit — using and extending that session's
+    persisted history, not a fresh one.
+
+    on_tool_call, if given, is called as on_tool_call(tool_name, arguments_json, result_json)
+    right after each tool executes — lets a caller (e.g. a UI) observe what
+    ran this turn without changing the return value for existing callers.
+    """
+    client = Groq()
+    messages = _get_session(session_id)
+    messages.append({"role": "user", "content": user_message})
+
+    for iteration in range(MAX_TOOL_ITERATIONS):
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            tools=GROQ_TOOLS,
+        )
+        message = response.choices[0].message
+        messages.append(message)
+
+        if not message.tool_calls:
+            return message.content  # model is done — final answer for this turn
+
+        for tool_call in message.tool_calls:
+            logger.info(
+                "tool_call_requested",
+                extra={"session_id": session_id, "tool": tool_call.function.name, "iteration": iteration},
+            )
+            tool_result = _execute_tool_call(tool_call, session_id=session_id)
+            if on_tool_call is not None:
+                on_tool_call(tool_call.function.name, tool_call.function.arguments, tool_result)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "name": tool_call.function.name,
+                    "content": tool_result,
+                }
+            )
+
+    logger.warning("max_tool_iterations_reached", extra={"session_id": session_id})
+    return (
+        "I wasn't able to finish that within the allowed number of tool calls "
+        "for this turn. Try rephrasing, or let me know how you'd like to proceed."
+    )
+
+
+if __name__ == "__main__":
+    # Quick manual test from the command line:
+    #   python groq_agent.py
+    # Type 'reset' to clear memory and start a new task in the same session.
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    logging.basicConfig(level=logging.INFO)
+
+    session_id = "local-test-session"
+    print("Ask about your database, or describe a validation task (Ctrl+C to quit, 'reset' to clear memory):")
+    while True:
+        try:
+            question = input("> ")
+        except (KeyboardInterrupt, EOFError):
+            break
+        if question.strip().lower() == "reset":
+            reset_session(session_id)
+            print("Session memory cleared.")
+            continue
+        answer = run_agent(question, session_id=session_id)
+        print(answer)

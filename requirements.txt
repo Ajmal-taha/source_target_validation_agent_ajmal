@@ -1,0 +1,6 @@
+psycopg2-binary>=2.9,<3.0
+sqlparse>=0.5,<0.6
+boto3>=1.34,<2.0      # only needed if using AWS Secrets Manager (DB_SECRET_ARN)
+python-dotenv>=1.0,<2.0   # loads .env into os.environ for local dev
+groq>=0.11,<1.0        # Groq LLM client, used by groq_agent.py
+streamlit
