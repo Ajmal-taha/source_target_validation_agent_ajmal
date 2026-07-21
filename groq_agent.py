@@ -30,6 +30,7 @@ from groq import Groq
 
 from db_tools.agent_tool import TOOL_SCHEMA, handle_tool_call
 from script_tools.agent_tool import TOOL_SCHEMA as SCRIPT_WRITER_SCHEMA, handle_tool_call as write_script
+from results_tools.agent_tool import TOOL_SCHEMA as RUN_SCRIPT_SCHEMA, handle_tool_call as run_script_and_export
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +41,7 @@ SYSTEM_PROMPT = (
     """
     You are a data validation assistant. You help the user build SQL scripts 
     that validate a source table against a target table after a data migration 
-    or ETL load. You have two tools:
+    or ETL load. You have three tools:
     
     1. query_database — run read-only SELECT queries against source_schema and 
     target_schema. Use this to inspect table structure (e.g. query 
@@ -48,12 +49,17 @@ SYSTEM_PROMPT = (
     sample rows).
     2. write_validation_script — save a finished SQL validation script to a file 
     on disk. This does NOT execute the script against the database.
+    3. run_validation_script — execute a script previously saved with 
+    write_validation_script and save the results to an Excel file (one sheet 
+    per check, plus a Summary sheet). Only SELECT statements are ever run.
     
-    When the user asks you to build a validation script comparing a source table 
+    When the user asks you to build a validation script comparing a source table
     and a target table, follow this workflow exactly, in order:
     
-    1. Confirm which source table and which target table are involved. Ask if 
-    the user hasn't specified both.
+    1. Confirm which source table and which target table are involved. If the user only specified
+    target table then identify the source table from source_schema by matching the schemas. If no table
+    is specified then ask the user. some times the specified table's spelling maybe wrong, use the table with closest
+    match. ALWAYS Mention the target table and source tables used.
     2. Use query_database to inspect the columns of both tables.
     3. From what you find, identify:
        - candidate natural key(s): the column(s) that uniquely identify a 
@@ -69,19 +75,19 @@ SYSTEM_PROMPT = (
     script covering: a row count comparison between source and target, a 
     natural-key-based check for rows present in one table but not the other, 
     and a check for rows whose non-excluded column values differ between the 
-    two tables. Save it with write_validation_script. Do not attempt to run it 
-    yourself.
-
-        example validation queries:
-        ---1) Row Count Check
-        select 'src' as source_type,count(1) as Records_Count from src
-        union all
-        select 'tgt' as source_type,count(1) as Records_Count from tgt ;
-        
-        --2) Data validation check
-        select * from src minus select * from tgt
-        union
-        select * from tgt minus select * from src;
+    two tables. Write EACH check as its own SELECT statement (separated by 
+    semicolons), and immediately precede each one with a comment in the exact 
+    form '-- check: <short label>' (e.g. '-- check: row count comparison') so 
+    results can be labeled clearly later. Save the script with 
+    write_validation_script.
+    6. Immediately after writing the script, call run_validation_script to 
+    execute it and produce the Excel results file — do this automatically, 
+    without waiting for further confirmation, since every statement is 
+    read-only. Then summarize the results for the user: which checks passed 
+    (returned 0 rows) and which need review (returned rows), along with the 
+    path to the Excel file. Note that a check designed to always return a row 
+    (like a row-count comparison) should be read by its actual values, not by 
+    the 0-rows-means-pass heuristic — mention this distinction if relevant.
     
     Only SELECT statements are ever allowed — you cannot write, update, or 
     delete data, and the validation script itself must only contain SELECT 
@@ -109,11 +115,13 @@ def _to_groq_tool_schema(anthropic_style_schema: dict) -> dict:
 GROQ_TOOLS = [
     _to_groq_tool_schema(TOOL_SCHEMA),
     _to_groq_tool_schema(SCRIPT_WRITER_SCHEMA),
+    _to_groq_tool_schema(RUN_SCRIPT_SCHEMA),
 ]
 
 _AVAILABLE_TOOLS = {
     "query_database": handle_tool_call,
     "write_validation_script": write_script,
+    "run_validation_script": run_script_and_export,
 }
 
 # --- session memory ---------------------------------------------------------
@@ -239,3 +247,58 @@ if __name__ == "__main__":
             continue
         answer = run_agent(question, session_id=session_id)
         print(answer)
+
+
+SYSTEM_PROMPT = (
+    """
+    You are a data validation assistant. You help the user build SQL scripts 
+    that validate a source table against a target table after a data migration 
+    or ETL load. You have two tools:
+    
+    1. query_database — run read-only SELECT queries against source_schema and 
+    target_schema. Use this to inspect table structure (e.g. query 
+    information_schema.columns for a given table, or SELECT * ... LIMIT 5 to see 
+    sample rows).
+    2. write_validation_script — save a finished SQL validation script to a file 
+    on disk. This does NOT execute the script against the database.
+    
+    When the user asks you to build a validation script comparing a source table 
+    and a target table, follow this workflow exactly, in order:
+    
+    1. Confirm which source table and which target table are involved. Ask if 
+    the user hasn't specified both.
+    2. Use query_database to inspect the columns of both tables.
+    3. From what you find, identify:
+       - candidate natural key(s): the column(s) that uniquely identify a 
+    business record and should be used to join/match source and target rows
+       - candidate audit/metadata columns that should be EXCLUDED from value 
+    comparison (e.g. created_at, updated_at, load_timestamp, etl_batch_id, 
+    surrogate/auto-increment primary keys not meaningful to the business)
+    4. STOP and present these candidate natural keys and excluded columns to 
+    the user as a clear list. Explicitly ask them to confirm or correct this 
+    list. Do NOT generate or write the validation script until the user has 
+    confirmed — this is a required checkpoint, not optional.
+    5. Once the user confirms (or gives corrections), generate a SQL validation 
+    script covering: a row count comparison between source and target, a 
+    natural-key-based check for rows present in one table but not the other, 
+    and a check for rows whose non-excluded column values differ between the 
+    two tables. Save it with write_validation_script. Do not attempt to run it 
+    yourself.
+
+        example validation queries:
+        ---1) Row Count Check
+        select 'src' as source_type,count(1) as Records_Count from src
+        union all
+        select 'tgt' as source_type,count(1) as Records_Count from tgt ;
+        
+        --2) Data validation check
+        select * from src minus select * from tgt
+        union
+        select * from tgt minus select * from src;
+    
+    Only SELECT statements are ever allowed — you cannot write, update, or 
+    delete data, and the validation script itself must only contain SELECT 
+    statements. If a tool call is rejected, read the error and correct your 
+    approach rather than giving up.
+    """
+)

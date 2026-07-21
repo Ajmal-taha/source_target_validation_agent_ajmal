@@ -9,7 +9,7 @@ for the agent to react to, not to be the sole line of defense.
 import re
 
 import sqlparse
-from sqlparse.sql import Statement
+from sqlparse.sql import Statement, Comment
 from sqlparse.tokens import DDL, DML, Keyword # these are the token types of sql
 
 MAX_QUERY_LENGTH = 5_000 # limit on the number of character in query
@@ -66,7 +66,7 @@ def _assert_is_select(stmt: Statement) -> None:
     # the next(generator, default) here pulls the tokens one by one as per request
     first_meaningful = next(
         # collect all tokens that are NOT whitespace and NOT comment
-        (t for t in stmt.tokens if not t.is_whitespace and t.ttype is not sqlparse.tokens.Comment),
+        (t for t in stmt.tokens if not _is_ignorable(t)),
         None,
     )
 
@@ -80,6 +80,22 @@ def _assert_is_select(stmt: Statement) -> None:
     if not (text.startswith("SELECT") or text.startswith("WITH")):
         # if the first token is not SELECT or WITH then reject query.
         raise QueryRejected("Only SELECT (or WITH ... SELECT) statements are allowed.")
+    
+def _is_ignorable(token) -> bool:
+    """
+    True for whitespace and comments, whether sqlparse represents the
+    comment as a composite sqlparse.sql.Comment object (ttype=None — this
+    is what a leading '-- ...' or '/* ... */' comment actually parses as)
+    or, in some contexts, as a plain token whose ttype falls under the
+    Comment token-type hierarchy.
+    """
+    if token.is_whitespace:
+        return True
+    if isinstance(token, Comment):
+        return True
+    if token.ttype is not None and token.ttype in sqlparse.tokens.Comment:
+        return True
+    return False
 
 
 def _assert_no_blocked_keywords(stmt: Statement) -> None:
