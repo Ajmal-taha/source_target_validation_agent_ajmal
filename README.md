@@ -191,9 +191,15 @@ python groq_agent.py
 ```
 Type `reset` at any point to clear the conversation and start a new task.
 
+## Agent Workflow
+
+| |
+| ![Agent Workflow](screenshots/agent_workflow.png) *Generail Agent Workflow |
+
 ## Screenshots
 
 | | |
 |---|---|
 | ![Chat interface](screenshots/screenshot1.png) *Starting a conversation with the agent* | ![Validation request](screenshots/screenshot2.png) *Requesting a validation script for a source/target table pair* |
 | ![Confirming keys](screenshots/screenshot3.png) *Reviewing and confirming the proposed natural keys and audit columns* | ![Final result](screenshots/screenshot4.png) *The generated validation script* |
+

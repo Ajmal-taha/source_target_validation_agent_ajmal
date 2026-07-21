@@ -13,7 +13,7 @@ from sqlparse.sql import Statement
 from sqlparse.tokens import DDL, DML, Keyword # these are the token types of sql
 
 MAX_QUERY_LENGTH = 5_000 # limit on the number of character in query
-DEFAULT_ROW_LIMIT = 500 # default limit to number of rows fetched
+DEFAULT_ROW_LIMIT = 50 # default limit to number of rows fetched
 MAX_ROW_LIMIT = 5_000 # hard limit to number of rows fetched
 
 # keywords that are blocked (only allowing select / with ... select stmts)
