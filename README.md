@@ -201,5 +201,4 @@ Type `reset` at any point to clear the conversation and start a new task.
 | | |
 |---|---|
 | ![Chat interface](screenshots/screenshot1.png) *Starting a conversation with the agent* | ![Validation request](screenshots/screenshot2.png) *Requesting a validation script for a source/target table pair* |
-| ![Confirming keys](screenshots/screenshot3.png) *Reviewing and confirming the proposed natural keys and audit columns* | ![Final result](screenshots/screenshot4.png) *The generated validation script* |
-
+| ![Confirming keys](screenshots/screenshot3.png) *Reviewing and confirming the proposed natural keys and audit columns* | ![Final result](screenshots/screenshot4.png) *The final result(generated validation scripts are written to a file)* |
