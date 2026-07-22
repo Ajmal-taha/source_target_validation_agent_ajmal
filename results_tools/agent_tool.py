@@ -32,6 +32,9 @@ TOOL_SCHEMA = {
 
 
 def handle_tool_call(tool_input: dict, *, session_id: str) -> dict:
+    """
+    handling the tool call by the agent
+    """
     result = run_and_export(
         tool_input["script_filename"],
         output_filename=tool_input.get("output_filename"),

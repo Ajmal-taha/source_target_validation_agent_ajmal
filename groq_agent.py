@@ -24,11 +24,12 @@ Memory design (deliberately simple, per your ask):
 import json
 import logging
 import os
+import time
 from typing import Dict, List
 
 from groq import Groq
 
-from db_tools.agent_tool import TOOL_SCHEMA, handle_tool_call
+from db_tools.agent_tool import TOOL_SCHEMA as DB_TOOL_SCHEMA, handle_tool_call
 from script_tools.agent_tool import TOOL_SCHEMA as SCRIPT_WRITER_SCHEMA, handle_tool_call as write_script
 from results_tools.agent_tool import TOOL_SCHEMA as RUN_SCRIPT_SCHEMA, handle_tool_call as run_script_and_export
 
@@ -129,6 +130,13 @@ SYSTEM_PROMPT = (
     (like a row-count comparison) should be read by its actual values, not by 
     the 0-rows-means-pass heuristic — mention this distinction if relevant.
     
+    CRITICAL SQL RULES (prevent Postgres errors):
+    - IDENTIFIER QUOTING: Always inspect exact column names from information_schema.columns.
+      In PostgreSQL, column names containing uppercase letters or spaces (e.g. "Open", "High", "Low", "Close", "Volume", "Symbol", "Company Name", "Industry") MUST be double-quoted (e.g. s."Open", s."Symbol", s."Company Name"). Unquoted identifiers are converted to lowercase by Postgres and will cause column-not-found errors (42703).
+    - DATA TYPE CASTING: Always inspect column data types from information_schema.columns.
+      If joined/compared columns have differing data types (e.g. VARCHAR vs DATE, like trade_date), add explicit type casts (e.g. s.trade_date::date = t.trade_date).
+    - UNION ALL TEXT CASTING: In value-difference queries using UNION ALL across different columns, cast source_val and target_val to ::text (e.g. s."Open"::text AS source_val, t.open::text AS target_val) so all UNION branches have compatible column types.
+
     Only SELECT statements are ever allowed — you cannot write, update, or 
     delete data, and the validation script itself must only contain SELECT 
     statements. If a tool call is rejected, read the error and correct your 
@@ -153,7 +161,7 @@ def _to_groq_tool_schema(anthropic_style_schema: dict) -> dict:
 
 
 GROQ_TOOLS = [
-    _to_groq_tool_schema(TOOL_SCHEMA),
+    _to_groq_tool_schema(DB_TOOL_SCHEMA),
     _to_groq_tool_schema(SCRIPT_WRITER_SCHEMA),
     _to_groq_tool_schema(RUN_SCRIPT_SCHEMA),
 ]
@@ -230,11 +238,22 @@ def run_agent(
     messages.append({"role": "user", "content": user_message})
 
     for iteration in range(MAX_TOOL_ITERATIONS):
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            tools=GROQ_TOOLS,
-        )
+        response = None
+        for attempt in range(3):
+            try:
+                response = client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    tools=GROQ_TOOLS,
+                )
+                break
+            except Exception as e:
+                if ("429" in str(e) or "rate_limit" in str(e).lower()) and attempt < 2:
+                    logger.warning(f"Groq API rate limit hit, backing off (attempt {attempt + 1}/3)...")
+                    time.sleep(5 * (attempt + 1))
+                else:
+                    raise e
+
         message = response.choices[0].message
         messages.append(message)
 

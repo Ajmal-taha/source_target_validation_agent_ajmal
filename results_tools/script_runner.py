@@ -21,12 +21,30 @@ from script_tools.script_guard import ScriptRejected, _validate_filename
 
 MAX_STATEMENTS_PER_SCRIPT = 20  # guard against a runaway script taking forever to execute
 
+# regex used to generated excel sheet label. trying to match --check: "purpose"
 _LABEL_PATTERN = re.compile(r"^--\s*check:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+# a regex to match unsafe chars for a sheet name
 _UNSAFE_SHEET_CHARS = re.compile(r"[\[\]:\*\?/\\]")
+
+# a marker that denotes the end of header comment inside the sql script
+# this header was inserted by script_writer
+_HEADER_END_MARKER = "-- ---- end header ----"
 
 
 @dataclass
 class StatementResult:
+    """
+    a dataclass to store the result of execution of a sql statement
+        -label: label for sheet name(generated based on query)
+        -sql: the sql statement executed
+        -success: flag to state the execution was success
+        -columns: list of columns fetched
+        -rows: lits of rows fetched
+        -row_count: count of the rows fetched
+        -duration: execution time
+        -error: string containing error message(if any)
+    """
     label: str
     sql: str
     success: bool
@@ -36,9 +54,15 @@ class StatementResult:
     duration_ms: int = 0
     error: Optional[str] = None
 
-
 @dataclass
 class ScriptRunResult:
+    """
+    a dataclass to store the result of executing a sql script(can contain multiple sql statements)
+        -success: flag to denote execution was success
+        -script_filename: filename of the script
+        -statements: list of the sql statements execution results
+        -error: string containing error message(if any)
+    """
     success: bool
     script_filename: str = ""
     statements: List[StatementResult] = field(default_factory=list)
@@ -61,9 +85,12 @@ def run_script(script_filename: str, *, requested_by: str = "agent") -> ScriptRu
             error=f"Script '{script_filename}' does not exist. Write it first with write_validation_script.",
         )
 
+    # reading raw text from the .sql file
     raw_text = target_path.read_text(encoding="utf-8")
+    # splits individual statements inside the script
     statement_texts = _split_statements(raw_text)
 
+   # verifying the count of sql statements
     if not statement_texts:
         return ScriptRunResult(success=False, error="No executable SQL statements found in script.")
     if len(statement_texts) > MAX_STATEMENTS_PER_SCRIPT:
@@ -72,6 +99,7 @@ def run_script(script_filename: str, *, requested_by: str = "agent") -> ScriptRu
             error=f"Script has {len(statement_texts)} statements, exceeding the max of {MAX_STATEMENTS_PER_SCRIPT}.",
         )
 
+    # executing each statment individually
     results = []
     for i, stmt_text in enumerate(statement_texts, start=1):
         label = _extract_label(stmt_text, i)
@@ -88,11 +116,11 @@ def run_script(script_filename: str, *, requested_by: str = "agent") -> ScriptRu
                 error=query_result.error,
             )
         )
-
+    # aggregating all statements execution results and returning
     return ScriptRunResult(success=True, script_filename=script_filename, statements=results)
 
 
-_HEADER_END_MARKER = "-- ---- end header ----"
+
 
 
 def _split_statements(sql_text: str) -> List[str]:
@@ -126,9 +154,17 @@ def _split_statements(sql_text: str) -> List[str]:
 
 
 def _extract_label(statement_text: str, index: int) -> str:
+    """
+    extracts and generate a lable
+    from sql statment that can be used as
+    sheet name for the excel sheet.
+    """
+    # searches for pattern "-- check:[purpose]" to generate sheet label
     match = _LABEL_PATTERN.search(statement_text)
     if match:
+        # replaces any chars that are unsafe for sheet name are replaced with underscore(_)
         label = _UNSAFE_SHEET_CHARS.sub("_", match.group(1).strip())[:31]
         if label:
             return label
+    # if no match 
     return f"Check_{index}"

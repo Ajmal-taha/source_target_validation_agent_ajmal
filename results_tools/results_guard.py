@@ -11,6 +11,7 @@ from pathlib import Path
 
 RESULTS_DIR = Path(os.environ.get("VALIDATION_RESULTS_DIR", "./validation_results")).resolve()
 
+# regex to match the file name (must end with .xlsx)
 FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9_\-]+\.xlsx$")
 
 
@@ -43,7 +44,8 @@ def validate_output_filename(filename: str) -> Path:
 
 def derive_output_filename(script_filename: str) -> str:
     """
-    'orders_check.sql' -> 'orders_check_results.xlsx'
+    deriving the excel file name from the sql file name
+    ex: 'orders_check.sql' -> 'orders_check_results.xlsx'
     """
     stem = script_filename[:-4] if script_filename.endswith(".sql") else script_filename
     safe_stem = re.sub(r"[^A-Za-z0-9_\-]", "_", stem)
