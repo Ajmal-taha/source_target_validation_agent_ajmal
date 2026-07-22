@@ -26,6 +26,7 @@ import logging
 import os
 import time
 from typing import Dict, List
+from pathlib import Path
 
 from groq import Groq
 
@@ -36,10 +37,14 @@ from results_tools.agent_tool import TOOL_SCHEMA as RUN_SCRIPT_SCHEMA, handle_to
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "openai/gpt-oss-120b"
-MAX_TOOL_ITERATIONS = 10  # hard stop so a confused model can't loop forever, per *single* run_agent() call
+MAX_TOOL_ITERATIONS = 20  # hard stop so a confused model can't loop forever, per *single* run_agent() call
 
-SYSTEM_PROMPT = (
-    """
+_SKILL_PATH = Path(__file__).parent / "skills" / "validation_workflow" / "SKILL.md"
+SYSTEM_PROMPT = _SKILL_PATH.read_text()
+
+
+#SYSTEM_PROMPT = (
+"""
     You are a data validation assistant. You help the user build SQL scripts 
     that validate a source table against a target table after a data migration 
     or ETL load. You have three tools:
@@ -141,8 +146,8 @@ SYSTEM_PROMPT = (
     delete data, and the validation script itself must only contain SELECT 
     statements. If a tool call is rejected, read the error and correct your 
     approach rather than giving up.
-    """
-)
+"""
+#)
 
 
 def _to_groq_tool_schema(anthropic_style_schema: dict) -> dict:
