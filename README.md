@@ -1,10 +1,15 @@
 # Source-and-Target Table Validation Agent
 
 An AI agent that inspects a source and target table pair (post-migration /
-post-ETL), proposes the natural key(s) and audit columns to use for
-comparison, and — once you confirm — writes a SQL validation script to
-disk. It never executes anything against the database except read-only
-`SELECT` queries used to understand the schema.
+post-ETL), identifies the natural key(s) and audit columns to use for
+comparison, and writes a SQL validation script to disk. It only executes read-only 
+`SELECT` queries against the database which is used to understand the schema.
+
+This project also wraps the tools into an local stdio MCP server using `FastMCP`,
+which is configured with vscode under `.vscode/mcp.json`. Then under `.github/` 
+we have configured a validation agent that can utilize this local MCP server. 
+We specified the workflow inside the `.github/skill/SKILL.md`.
+
 
 ## Architecture
 
@@ -13,29 +18,37 @@ disk. It never executes anything against the database except read-only
    You  ───────────▶│  streamlit_app  │  chat UI, one session per browser tab
                     └────────┬────────┘
                              │
-                    ┌────────▼────────┐
-                    │   groq_agent    │  LLM orchestration + per-session memory
-                    │  (Groq API,     │  system prompt enforces the workflow:
-                    │  local tool     │  inspect → propose keys → confirm → write
-                    │  calling loop)  │
-                    └───┬─────────┬───┘
-                        │         │
-              ┌─────────▼───┐   ┌─▼─────────────┐
-              │  db_tools   │   │  script_tools  │
-              │ (read SQL   │   │ (write .sql    │
-              │  from RDS)  │   │  files to disk)│
-              └──────┬──────┘   └───────┬────────┘
-                     │                  │
-              ┌──────▼──────┐   ┌───────▼────────┐
-              │  Postgres   │   │ generated_sql_  │
-              │  (RDS)      │   │ scripts/        │
-              └─────────────┘   └────────────────┘
+                    ┌────────▼─────────────────────────────────────┐
+                    │            groq_agent                        │  LLM orchestration + per-session memory
+                    │           (Groq API,                         │  system prompt enforces the workflow:
+                    │           local tool                         │  inspect → propose keys → confirm → write
+                    │           calling loop)                      │
+                    └───┬─────────┬─────────────────────┬──────────┘
+                        │         │                     |
+              ┌─────────▼───┐   ┌─▼──────────────┐    ┌─▼───────────────────────────┐
+              │  db_tools   │   │  script_tools  │    |results_tools                |
+              │ (read SQL   │   │ (write .sql    │    |(execute .sql scripts        |
+              │  from RDS)  │   │  files to disk)│    |and write results to         |
+              └──────┬──────┘   └───────┬────────┘    |execl as validation report   |
+                     │                  │             └───────┬─────────────────────┘ 
+              ┌──────▼──────┐   ┌───────▼────────┐    ┌───────▼─────────────────────┐
+              │  Postgres   │   │ generated_sql_ │    |   validation_results/       |
+              │  (RDS)      │   │ scripts/       │    |<validation_report_name>.xlsx|
+              └─────────────┘   └────────────────┘    └─────────────────────────────┘
 ```
 
 The LLM never talks to Postgres or the filesystem directly — it only ever
-sees two tool schemas (`query_database`, `write_validation_script`) and
-decides when to call them. All actual execution, validation, and logging
-happens in your own code (`db_tools/` and `script_tools/`).
+sees the tools schemas (`query_database`, `write_validation_script`, `run_validation_script`) and
+decides when to call them. All actual execution, validation, logging, file writing
+happens in your own code (`db_tools/`, `script_tools/`, `results_tools/`).
+
+## Agent Workflow
+| ![Agent Workflow](screenshots/agent_workflow.png) *General Agent Workflow |
+  - 1. Identify the source and target tables.
+  - 2. Inspect both tables' columns
+  - 3. Identify candidate keys and exclusions
+  - 4. generate a SQL validation script covering
+  - 5. Run validation script which also writes the results into excel file
 
 ## Project Layout
 
@@ -51,6 +64,14 @@ db_tools/
 script_tools/
   script_guard.py       # rejects filenames/paths and SQL content that aren't safe
   script_writer.py       # writes validated SQL scripts into OUTPUT dir, with a header
+  agent_tool.py          # tool schema + handler for an LLM agent framework
+  __init__.py
+
+results_tools/
+  results_guard.py       # rejects filenames/paths that aren't safe. used when writing validation report .xlsx
+  script_runner.py       # runs the sql commands from already written sql script
+  execl_writer.py        # writes results of validated SQL scripts into an xlsx file with each statment in result in seperat sheet
+  validation_runner.py   # ties together the other modules into single run_and_export function
   agent_tool.py          # tool schema + handler for an LLM agent framework
   __init__.py
 
@@ -116,6 +137,27 @@ database. The risk is entirely filesystem-level.
    unless `overwrite=True` is explicitly passed. Every generated file gets
    a metadata header (who generated it, when) for traceability.
 
+### `results_tools/` — SQL validation script executor + excel report writer.
+
+The risk here involves both running scripts and then writing files.
+(database + filesystem-level).
+Reusing validations from both db_tools and script_tools
+
+1. **`results_guard.py`** — filenames are restricted to an allowlist regex
+   (letters, numbers, underscores, hyphens, and a mandatory `.xlsx`
+   extension — no path separators, no `..` traversal), and the resolved
+   absolute path is independently re-checked to confirm it's still inside
+   the sandboxed `validation_results/` directory before anything
+   touches disk. 
+2. **`script_runner.py`** — reuses `_validate_filename` from `script_tools`
+    to verify that sql script is within sandbox. splits the script into 
+    sql statements that are executed by reusing the `run_agent_query` from
+    `db_tools` 
+3. **`excel_writer.py`** - writes the results of the execution of sql
+    script into a excel validation report using pandas and openpyxl.
+    each sql statement execution result is written in a sperate sheet
+    and the name of sheet is determined by the tag `--check: <tag-name>`
+
 ### `groq_agent.py` — LLM orchestration
 
 - **Local tool calling**: Groq's API never touches the database or
@@ -135,11 +177,10 @@ database. The risk is entirely filesystem-level.
   Groq's context length limit.
 - **Enforced workflow**: the system prompt requires the model to (1)
   confirm the source/target tables, (2) inspect their schemas via
-  `query_database`, (3) propose candidate natural keys and audit columns
-  to exclude, (4) **stop and wait for explicit user confirmation** before
-  proceeding, and only then (5) generate and save the validation script.
-  This checkpoint is why session memory matters — the "yes, that's
-  right" from the user has to arrive as a separate turn.
+  `query_database`, (3) identify candidate natural keys and audit columns
+  to exclude, (4) generate and save the validation script, (5) execute the
+  validation script and write the results into an excel file as validation report.
+
 
 ### `streamlit_app.py` — chat UI
 
@@ -179,7 +220,7 @@ pull credentials from AWS Secrets Manager.
 
 ## Usage
 
-**Chat UI (recommended):**
+**Chat UI:**
 ```bash
 streamlit run streamlit_app.py
 ```
@@ -191,14 +232,14 @@ python groq_agent.py
 ```
 Type `reset` at any point to clear the conversation and start a new task.
 
-## Agent Workflow
-
-| |
-| ![Agent Workflow](screenshots/agent_workflow.png) *Generail Agent Workflow |
+**Github Copilot Agent:**
+  - Open copilot Chat
+  - select the SQL Data Validation Agent
+  - Now give the prompt and let the agent work
 
 ## Screenshots
 
 | | |
 |---|---|
-| ![Chat interface](screenshots/screenshot1.png) *Starting a conversation with the agent* | ![Validation request](screenshots/screenshot2.png) *Requesting a validation script for a source/target table pair* |
-| ![Confirming keys](screenshots/screenshot3.png) *Reviewing and confirming the proposed natural keys and audit columns* | ![Final result](screenshots/screenshot4.png) *The final result(generated validation scripts are written to a file)* |
+| ![Github Copilot Agent Interface](screenshots/screenshot_copilot.png) *Results of validation agent inside github copilot* | ![Streamlit Chat Interface](screenshots/screenshot_streamlit.png) *Requesting a validation script for a source/target table pair* |
+
