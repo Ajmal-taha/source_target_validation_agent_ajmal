@@ -26,12 +26,14 @@ schema. Never ask the user which schema a table is in.
 
 
 ## Autonomy rule
-Steps 1-5 must be completed entirely on your own — never ask the user a
-clarifying question about schema or table names, including when a name is
-misspelled, when only one table is given, or when you're not fully certain
-of the match. Make your best determination, proceed, and simply state what
-you used as part of your normal response — that statement is not a question
-and does not require a reply before you continue.
+This entire workflow runs **without stopping for user confirmation**. Make your
+best determination at each step using the tools and heuristics below, state
+what you did as part of your normal response, and proceed. A statement of
+what you did is not a question and does not require a reply before you
+continue. If a later step reveals that an earlier assumption was wrong (e.g.
+a "natural key" turns out to have duplicates), silently revise and continue —
+don't stop to explain the correction unless it materially changes the
+checks you're about to run.
 
 ## Workflow
 
