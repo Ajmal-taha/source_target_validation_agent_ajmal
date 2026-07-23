@@ -6,3 +6,4 @@ groq>=0.11,<1.0        # Groq LLM client, used by groq_agent.py
 streamlit
 pandas>=2.0,<3.0
 openpyxl>=3.1,<4.0
+mcp>=1.0,<2.0                # MCP server SDK, used by mcp_server.py for VS Code/Copilot integration
