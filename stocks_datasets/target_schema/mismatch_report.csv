@@ -1,0 +1,4 @@
+"mismatch_id","mismatch_type","symbol","detail","detected_at"
+1,missing_metadata,BAJAUTOFIN,No matching company metadata found for this symbol,2026-07-16 12:08:32.101
+2,unused_metadata,INFRATEL,Symbol exists in metadata but has no price history,2026-07-16 12:09:34.864
+3,unused_metadata,ADANIPORTS,Symbol exists in metadata but has no price history,2026-07-16 12:09:34.864
